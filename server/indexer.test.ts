@@ -96,6 +96,16 @@ describe("thread event fold", () => {
       { metadata: { removedTurnId: "turn" } }), started(3, "second")], fork);
     expect(state.handoffs).toEqual([]);
   });
+  it("leaves the turns a fork inherits with its source", () => {
+    const inherited = [request(1, "r", "tell", "sender"), started(2), accepted(3, "r"),
+      event(4, "turn/completed", "turn", { status: "completed" })];
+    const own = [request(5, "go", "spawn"), started(6, "own"), accepted(7, "go", "own")];
+    const fork = { ...thread, originKind: "fork", sourceThreadId: "source", createdAt: 45 };
+    const state = foldEvents(emptyIndex(), [...inherited, ...own], fork);
+    expect(Object.keys(state.turns)).toEqual(["own"]);
+    expect(state.handoffs).toMatchObject([{ id: "source>own", kind: "fork", at: 50 }]);
+    expect(state.lastSeq).toBe(7);
+  });
   it("allows provider turns without an input request", () => {
     expect(fold([started(1)]).turns.turn.block).toMatchObject({ title: "", status: "running", end: null, initiatorConfirmed: false });
   });

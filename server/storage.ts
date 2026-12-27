@@ -40,7 +40,7 @@ export class LanesStorage {
       }
       for (const id of old.keys()) this.db.prepare("DELETE FROM lane_blocks WHERE id = ?").run(id);
       this.db.prepare("DELETE FROM lane_handoffs WHERE to_thread_id = ?").run(thread.id);
-      const putHandoff = this.db.prepare("INSERT INTO lane_handoffs VALUES (?, ?, ?, ?, ?, ?)");
+      const putHandoff = this.db.prepare("INSERT OR REPLACE INTO lane_handoffs VALUES (?, ?, ?, ?, ?, ?)");
       for (const handoff of state.handoffs) putHandoff.run(handoff.id, handoff.fromThreadId,
         handoff.toThreadId, handoff.toBlockId, handoff.at, JSON.stringify(handoff));
     })();
