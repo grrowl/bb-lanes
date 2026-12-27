@@ -357,6 +357,48 @@ describe("lanes backend", () => {
     service.controller.abort();
     await service.done;
   });
+  it("indexes a source and its fork when bb copied the source's turns into the fork", async () => {
+    const copied = [event(1, "client/turn/requested", "", { requestId: "r", source: "tell", senderThreadId: "sender" }, 10),
+      event(2, "turn/started", "shared", {}, 20), event(3, "turn/input/accepted", "shared", { clientRequestId: "r" }, 21),
+      event(4, "turn/completed", "shared", { status: "completed" }, 30)];
+    const histories: Record<string, IndexEvent[]> = { source: copied, fork: [...copied, event(5, "turn/started", "own", {}, 60)] };
+    const threads = [makeThreadResponse({ id: "source", status: "active", updatedAt: Date.now() }),
+      makeThreadResponse({ id: "fork", status: "active", updatedAt: Date.now(), createdAt: 50, originKind: "fork", sourceThreadId: "source" })];
+    const host = setup();
+    host.harness.inspection.sdk.stub("threads.list", async () => threads);
+    host.harness.inspection.sdk.stub("threads.get", async ({ threadId }) => threads.find(thread => thread.id === threadId)!);
+    host.harness.inspection.sdk.stub("threads.events.list", async (args: EventListArgs) =>
+      histories[args.threadId].filter(item => item.seq > Number(args.afterSeq ?? 0)) as never);
+    const service = await boot(host);
+    const snapshot = await host.harness.behavior.callRpc("lanes_window", { since: 0 }) as LanesSnapshot;
+    expect(snapshot.blocks.map(block => [block.threadId, block.id])).toEqual([["source", "shared"], ["fork", "own"]]);
+    expect(snapshot.handoffs.map(handoff => handoff.id)).toEqual(["sender>shared", "source>own"]);
+    service.controller.abort();
+    await service.done;
+  });
+  it("backs off a thread that keeps failing, even while its events keep arriving", async () => {
+    vi.useFakeTimers();
+    const host = setup([event(1, "turn/started", "turn")]);
+    await plugin(host.bb);
+    host.list.mockRejectedValue(new Error("Permanent failure"));
+    const service = host.harness.behavior.runService("lanes-indexer");
+    for (let second = 0; second < 3600; second++) {
+      host.emit({ id: "t", changes: ["events-appended"], metadata: { eventTypes: ["turn/completed"] } } as never);
+      await vi.advanceTimersByTimeAsync(1000);
+    }
+    // One quick retry, 5s doubling to the five-minute cap, then one attempt per 300s.
+    expect(host.list.mock.calls.length).toBeLessThanOrEqual(20);
+    expect(host.list.mock.calls.length).toBeGreaterThan(10);
+    host.list.mockReset();
+    host.list.mockResolvedValue([]);
+    await vi.advanceTimersByTimeAsync(300_000);
+    host.list.mockClear();
+    host.emit({ id: "t", changes: ["events-appended"], metadata: { eventTypes: ["turn/completed"] } } as never);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(host.list).toHaveBeenCalledTimes(1);
+    service.controller.abort();
+    await service.done;
+  });
   it("stops an in-flight history read promptly when the service aborts", async () => {
     const host = setup();
     let entered!: () => void;

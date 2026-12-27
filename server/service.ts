@@ -7,6 +7,9 @@ import { LanesStorage } from "./storage";
 const WEEK = 7 * 24 * 60 * 60 * 1000;
 // bb caps a thread events page at 100 rows; thread list pages use the same size.
 const PAGE_SIZE = 100;
+const DEBOUNCE_MS = 150;
+const RETRY_MS = 5000;
+const MAX_RETRY_MS = 5 * 60 * 1000;
 const relevantTypes = new Set<string>(INDEX_EVENT_TYPES);
 export class LanesService {
   readonly storage: LanesStorage;
@@ -14,6 +17,8 @@ export class LanesService {
   private disposed = false;
   private readonly deletedThreads = new Set<string>();
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Consecutive failures per thread; while set, the thread's timer is its next retry. */
+  private readonly failures = new Map<string, number>();
   private readonly jobs = new Map<string, Promise<void>>();
   private readonly details = new Map<string, { expires: number; value: BlockDetail }>();
   private readonly subscriptions: (() => void)[] = [];
@@ -33,18 +38,27 @@ export class LanesService {
   schedule(threadId: string) {
     if (this.disposed) return;
     const previous = this.timers.get(threadId);
+    // New events must not cut a failing thread's backoff short.
+    if (previous && this.failures.has(threadId)) return;
     if (previous) clearTimeout(previous);
+    this.runLater(threadId, DEBOUNCE_MS);
+  }
+  private runLater(threadId: string, delay: number) {
     this.timers.set(threadId, setTimeout(() => {
       this.timers.delete(threadId);
-      void this.refresh(threadId).catch((error: unknown) => {
-        if (this.disposed) return;
-        this.bb.log.warn(`Could not update lane ${threadId}; retrying: ${error instanceof Error ? error.message : String(error)}`);
-        this.timers.set(threadId, setTimeout(() => {
-          this.timers.delete(threadId);
-          this.schedule(threadId);
-        }, 5000));
-      });
-    }, 150));
+      void this.refresh(threadId).catch((error: unknown) => this.retry(threadId, error));
+    }, delay));
+  }
+  /** One quick retry covers a blip. After that each attempt may re-read the whole history, so back off. */
+  private retry(threadId: string, error: unknown) {
+    if (this.disposed || this.deletedThreads.has(threadId)) return;
+    const failures = this.failures.get(threadId) ?? 0;
+    const delay = failures === 0 ? DEBOUNCE_MS : Math.min(MAX_RETRY_MS, RETRY_MS * 2 ** Math.min(failures - 1, 10));
+    this.failures.set(threadId, failures + 1);
+    this.bb.log.warn(`Could not update lane ${threadId}; retrying in ${delay / 1000}s: ${error instanceof Error ? error.message : String(error)}`);
+    const previous = this.timers.get(threadId);
+    if (previous) clearTimeout(previous);
+    this.runLater(threadId, delay);
   }
   refresh(threadId: string): Promise<void> {
     const previous = this.jobs.get(threadId) ?? Promise.resolve();
@@ -81,6 +95,7 @@ export class LanesService {
       JSON.stringify(previous.turns[turn.block.id]?.block) !== JSON.stringify(turn.block)).map(turn => turn.block);
     const removed = Object.keys(previous.turns).some(id => !next.turns[id]);
     this.storage.save(current, next);
+    this.failures.delete(threadId);
     for (const key of this.details.keys()) if (key.startsWith(`${threadId}:`)) this.details.delete(key);
     const handoffs = this.storage.handoffsFor(threadId);
     const old = new Map(oldHandoffs.map(handoff => [handoff.id, JSON.stringify(handoff)]));
@@ -117,11 +132,7 @@ export class LanesService {
       while (!this.disposed && cursor < threads.length) {
         const thread = threads[cursor++];
         // One unreadable thread must not stall the rest of the backfill; retry it on its own.
-        await this.refresh(thread.id).catch((error: unknown) => {
-          if (this.disposed) return;
-          this.bb.log.warn(`Could not index lane ${thread.id}: ${error instanceof Error ? error.message : String(error)}`);
-          this.schedule(thread.id);
-        });
+        await this.refresh(thread.id).catch((error: unknown) => this.retry(thread.id, error));
       }
     };
     const results = await Promise.allSettled([worker(), worker()]);
@@ -149,6 +160,7 @@ export class LanesService {
         const timer = this.timers.get(event.id);
         if (timer) clearTimeout(timer);
         this.timers.delete(event.id);
+        this.failures.delete(event.id);
         this.storage.remove(event.id);
         this.publish();
         return;

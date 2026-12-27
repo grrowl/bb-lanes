@@ -13,6 +13,7 @@ export interface IndexThread {
   parentThreadId: string | null;
   status: string;
   updatedAt: number;
+  createdAt?: number;
   title?: string | null;
   projectId?: string;
   originKind?: string | null;
@@ -45,7 +46,7 @@ export interface IndexedTurn {
   syntheticEnd: boolean;
 }
 /** Bump when folding changes turns or handoffs; stored indexes from older versions are rebuilt. */
-export const INDEX_VERSION = 5;
+export const INDEX_VERSION = 6;
 
 export interface ThreadIndex {
   version: number;
@@ -169,9 +170,13 @@ function applyRequest(turn: IndexedTurn, request: InputRequest) {
 /** Incremental and deterministic. Persist the returned state, including unaccepted requests. */
 export function foldEvents(previous: ThreadIndex, events: readonly IndexEvent[], thread: IndexThread): ThreadIndex {
   const state = structuredClone(previous);
+  // bb copies the source's turns into a fork with their original ids and times.
+  // They ran in the source's lane, so the fork's own history starts at its creation.
+  const ownSince = thread.originKind === "fork" ? thread.createdAt ?? 0 : 0;
   for (const event of events) {
     if (event.seq <= state.lastSeq) continue;
     state.lastSeq = event.seq;
+    if (event.createdAt < ownSince) continue;
     const data = object(event.data);
     if (event.type === "system/operation") {
       const removed = string(object(data.metadata).removedTurnId);

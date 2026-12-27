@@ -52,7 +52,7 @@ export interface BlockAsk {
 }
 
 export interface LaneBlock {
-  /** bb turn id (scope.turnId). Unique across threads. */
+  /** bb turn id (scope.turnId). Unique across lanes: turns a fork inherits stay with its source. */
   id: string;
   threadId: string;
   /** The model id that ran the turn, when known. */
